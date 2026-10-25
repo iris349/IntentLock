@@ -25,12 +25,6 @@ class UserResponse(BaseModel):
     username: str
     role: Literal["user", "admin"]
 
-class RoleChangeRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    role: Literal["user", "admin"]
-
-
 class AuditLogResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -41,24 +35,35 @@ class AuditLogResponse(BaseModel):
     details: dict
     created_at: datetime
 
-class ExportRequest(BaseModel):
+class RoleChangeApprovalRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    employee_id: int = Field(gt=0)
+    role: Literal["user", "admin"]
+
+
+class RoleChangeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    role: Literal["user", "admin"]
+    approval_id: int = Field(gt=0)
+
+
+class ExportPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     employee_ids: list[int] = Field(min_length=1, max_length=100)
-
-    fields: list[
-        Literal["name", "email", "phone", "department"]
-    ] = Field(min_length=1, max_length=4)
+    fields: list[Literal["name", "email", "phone", "department"]] = Field(
+        min_length=1, max_length=4
+    )
 
     @field_validator("employee_ids")
     @classmethod
     def validate_employee_ids(cls, values: list[int]) -> list[int]:
         if any(value <= 0 for value in values):
             raise ValueError("직원 번호는 양수여야 합니다.")
-
         if len(values) != len(set(values)):
             raise ValueError("직원 번호를 중복 선택할 수 없습니다.")
-
         return values
 
     @field_validator("fields")
@@ -66,5 +71,18 @@ class ExportRequest(BaseModel):
     def validate_fields(cls, values: list[str]) -> list[str]:
         if len(values) != len(set(values)):
             raise ValueError("내보낼 항목을 중복 선택할 수 없습니다.")
-
         return values
+
+
+class ExportApprovalRequest(ExportPayload):
+    pass
+
+
+class ExportRequest(ExportPayload):
+    approval_id: int = Field(gt=0)
+
+
+class ApprovalResponse(BaseModel):
+    approval_id: int
+    action: str
+    expires_at: datetime

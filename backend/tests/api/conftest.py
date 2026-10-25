@@ -21,11 +21,18 @@ def client():
         poolclass=StaticPool,
     )
 
+    
     @event.listens_for(engine, "connect")
     def enable_foreign_keys(connection, connection_record):
         connection.execute("PRAGMA foreign_keys=ON")
 
-    TestSession = sessionmaker(bind=engine)
+    TestSession = sessionmaker(
+        bind=engine,
+        autoflush=False,
+        expire_on_commit=False,
+    )
+    app.state.test_session_factory = TestSession
+
     Base.metadata.create_all(engine)
 
     with TestSession() as db:

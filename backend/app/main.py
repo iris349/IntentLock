@@ -1,21 +1,25 @@
 import csv
 import io
+from datetime import datetime, timedelta, timezone
 
-from fastapi.responses import Response
 from fastapi import Depends, FastAPI, HTTPException
+from fastapi.responses import Response
 from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy import select
 from sqlalchemy.orm import Session
-from app.models import AuditLog, Employee, User
+
 from app.database import get_db
+from app.models import Approval, AuditLog, Employee, User
 from app.schemas import (
+    ApprovalResponse,
     AuditLogResponse,
     EmployeeResponse,
+    ExportApprovalRequest,
     ExportRequest,
+    RoleChangeApprovalRequest,
     RoleChangeRequest,
     TokenResponse,
     UserResponse,
-
 )
 from app.security import (
     DUMMY_HASH,
@@ -26,7 +30,46 @@ from app.security import (
 )
 
 app = FastAPI(title="IntentLock 실습 서비스")
+APPROVAL_TTL_MINUTES = 5
 
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def validate_approval(
+    db: Session,
+    approval_id: int,
+    current_user: User,
+    action: str,
+    expected_payload: dict,
+) -> Approval:
+    approval = db.scalar(
+        select(Approval)
+        .where(Approval.id == approval_id)
+        .with_for_update()
+    )
+
+    if approval is None:
+        raise HTTPException(status_code=404, detail="승인을 찾을 수 없습니다.")
+
+    if approval.actor_user_id != current_user.id:
+        raise HTTPException(status_code=403, detail="다른 사용자의 승인입니다.")
+
+    if approval.action != action or approval.payload != expected_payload:
+        raise HTTPException(status_code=409, detail="승인 내용이 요청과 일치하지 않습니다.")
+
+    if approval.consumed_at is not None:
+        raise HTTPException(status_code=409, detail="이미 사용된 승인입니다.")
+
+    expires_at = approval.expires_at
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+
+    if utc_now() >= expires_at:
+        raise HTTPException(status_code=410, detail="승인이 만료되었습니다.")
+
+    return approval
 
 @app.get("/health")
 def health_check():
@@ -71,6 +114,84 @@ def get_employees(
 ):
     statement = select(Employee).order_by(Employee.id)
     return db.scalars(statement).all()
+@app.post("/approvals/role-change", response_model=ApprovalResponse)
+def create_role_change_approval(
+    body: RoleChangeApprovalRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_admin),
+):
+    employee = db.get(Employee, body.employee_id)
+
+    if employee is None:
+        raise HTTPException(status_code=404, detail="직원을 찾을 수 없습니다.")
+
+    if employee.role == body.role:
+        raise HTTPException(status_code=409, detail="이미 해당 권한입니다.")
+
+    expires_at = utc_now() + timedelta(minutes=APPROVAL_TTL_MINUTES)
+    approval = Approval(
+        actor_user_id=current_user.id,
+        action="employee_role_change",
+        payload={
+            "employee_id": employee.id,
+            "previous_role": employee.role,
+            "new_role": body.role,
+        },
+        expires_at=expires_at,
+    )
+    db.add(approval)
+    db.commit()
+    db.refresh(approval)
+
+    return ApprovalResponse(
+        approval_id=approval.id,
+        action=approval.action,
+        expires_at=approval.expires_at,
+    )
+
+
+@app.post("/approvals/export", response_model=ApprovalResponse)
+def create_export_approval(
+    body: ExportApprovalRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_admin),
+):
+    statement = select(Employee.id).where(Employee.id.in_(body.employee_ids))
+    existing_ids = set(db.scalars(statement).all())
+    missing_ids = [
+        employee_id
+        for employee_id in body.employee_ids
+        if employee_id not in existing_ids
+    ]
+
+    if missing_ids:
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "message": "존재하지 않는 직원이 포함되어 있습니다.",
+                "missing_employee_ids": missing_ids,
+            },
+        )
+
+    expires_at = utc_now() + timedelta(minutes=APPROVAL_TTL_MINUTES)
+    approval = Approval(
+        actor_user_id=current_user.id,
+        action="employee_export",
+        payload={
+            "employee_ids": body.employee_ids,
+            "fields": body.fields,
+        },
+        expires_at=expires_at,
+    )
+    db.add(approval)
+    db.commit()
+    db.refresh(approval)
+
+    return ApprovalResponse(
+        approval_id=approval.id,
+        action=approval.action,
+        expires_at=approval.expires_at,
+    )
 
 @app.patch(
     "/employees/{employee_id}/role",
@@ -92,6 +213,18 @@ def change_employee_role(
 
     previous_role = employee.role
 
+    approval = validate_approval(
+        db=db,
+        approval_id=body.approval_id,
+        current_user=current_user,
+        action="employee_role_change",
+        expected_payload={
+            "employee_id": employee.id,
+            "previous_role": previous_role,
+            "new_role": body.role,
+        },
+    )
+
     if previous_role == body.role:
         raise HTTPException(
             status_code=409,
@@ -99,6 +232,7 @@ def change_employee_role(
         )
 
     employee.role = body.role
+    approval.consumed_at = utc_now()
 
     log = AuditLog(
         actor_user_id=current_user.id,
@@ -109,15 +243,10 @@ def change_employee_role(
             "new_role": body.role,
         },
     )
-
     db.add(log)
-
-    # 권한 변경과 기록 저장을 함께 확정
     db.commit()
     db.refresh(employee)
-
     return employee
-
 
 @app.get(
     "/audit-logs",
@@ -172,7 +301,16 @@ def export_employees(
                 "missing_employee_ids": missing_ids,
             },
         )
-
+    approval = validate_approval(
+        db=db,
+        approval_id=body.approval_id,
+        current_user=current_user,
+        action="employee_export",
+        expected_payload={
+            "employee_ids": body.employee_ids,
+            "fields": body.fields,
+        },
+    )
     # 사용자에게 익숙한 CSV 열 이름
     field_labels = {
         "name": "이름",
@@ -206,7 +344,7 @@ def export_employees(
 
     # BOM을 포함해 한글 CSV를 생성
     csv_bytes = output.getvalue().encode("utf-8-sig")
-
+    approval.consumed_at = utc_now()
     db.add(
         AuditLog(
             actor_user_id=current_user.id,
