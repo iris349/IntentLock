@@ -20,6 +20,8 @@ from app.schemas import (
     RoleChangeRequest,
     TokenResponse,
     UserResponse,
+    TransactionVerifyRequest,
+    TransactionVerifyResponse
 )
 from app.security import (
     DUMMY_HASH,
@@ -99,6 +101,36 @@ def login(
         access_token=create_access_token(user.id)
     )
 
+SUPPORTED_CHAIN_IDS = {1, 11155111}
+
+
+@app.post(
+    "/transactions/verify",
+    response_model=TransactionVerifyResponse,
+)
+def verify_transaction(
+    body: TransactionVerifyRequest,
+    current_user: User = Depends(get_current_user),
+):
+    risk_flags = []
+
+    chain_supported = body.chain_id in SUPPORTED_CHAIN_IDS
+
+    if not chain_supported:
+        risk_flags.append("unsupported_chain")
+
+    if body.data != "0x":
+        risk_flags.append("contract_call_requires_review")
+
+    risk_flags.append("onchain_verification_not_performed")
+
+    return TransactionVerifyResponse(
+        status="review_required",
+        format_valid=True,
+        chain_supported=chain_supported,
+        risk_flags=risk_flags,
+        message="입력 형식만 확인했습니다. 실제 트랜잭션의 안전성은 검증되지 않았습니다.",
+    )
 
 @app.get("/auth/me", response_model=UserResponse)
 def read_me(

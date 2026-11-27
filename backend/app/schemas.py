@@ -86,3 +86,27 @@ class ApprovalResponse(BaseModel):
     approval_id: int
     action: str
     expires_at: datetime
+
+class TransactionVerifyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    chain_id: int = Field(gt=0)
+
+    to: str = Field(
+        pattern=r"^0x[a-fA-F0-9]{40}$"
+    )
+
+    value: str = Field(
+        pattern=r"^(0|[1-9][0-9]*)$"
+    )
+
+    data: str = Field(
+        pattern=r"^0x(?:[a-fA-F0-9]{2})*$"
+    )
+
+class TransactionVerifyResponse(BaseModel):
+    status: Literal["review_required"]
+    format_valid: bool
+    chain_supported: bool
+    risk_flags: list[str]
+    message: str
