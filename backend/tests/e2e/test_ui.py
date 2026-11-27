@@ -153,17 +153,48 @@ def test_admin_normal_flow(page):
             [employee["name"], employee["email"]],
         ]
 
+    
     finally:
-        # UI 테스트가 중간에 실패해도 원래 권한으로 복원
-        restore = page.request.patch(
-            f"http://127.0.0.1:8000/employees/{employee['id']}/role",
+        # 현재 권한을 확인한 뒤 필요한 경우에만 복원
+        current_response = page.request.get(
+            "http://127.0.0.1:8000/employees",
             headers=headers,
-            data={"role": original_role},
+        )
+        assert current_response.ok
+
+        current_employees = current_response.json()
+        current_role = next(
+            item["role"]
+            for item in current_employees
+            if item["id"] == employee["id"]
         )
 
-        assert restore.status in (200, 409), (
-            "원래 권한 복원 실패: " + restore.text()
-        )
+        if current_role != original_role:
+            restore_approval = page.request.post(
+                "http://127.0.0.1:8000/approvals/role-change",
+                headers=headers,
+                data={
+                    "employee_id": employee["id"],
+                    "role": original_role,
+                },
+            )
+            assert restore_approval.status == 200, (
+                "권한 복원 승인 생성 실패: "
+                + restore_approval.text()
+            )
+
+            approval_id = restore_approval.json()["approval_id"]
+            restore = page.request.patch(
+                f"http://127.0.0.1:8000/employees/{employee['id']}/role",
+                headers=headers,
+                data={
+                    "role": original_role,
+                    "approval_id": approval_id,
+                },
+            )
+            assert restore.status == 200, (
+                "권한 복원 실패: " + restore.text()
+            )
 
 
 def test_ordinary_user_screen(page):

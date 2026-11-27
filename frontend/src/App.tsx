@@ -195,6 +195,7 @@ function App() {
     )
   }
 
+  
   async function executeRoleChange() {
     if (!pendingRole) return
 
@@ -203,13 +204,32 @@ function App() {
     setMessage('')
 
     try {
+      const approvalResponse = await authorizedFetch(
+        '/approvals/role-change',
+        token,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            employee_id: selection.employee.id,
+            role: selection.newRole,
+          }),
+        },
+      )
+
+      const approval: { approval_id: number } =
+        await approvalResponse.json()
+
       const response = await authorizedFetch(
         `/employees/${selection.employee.id}/role`,
         token,
         {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ role: selection.newRole }),
+          body: JSON.stringify({
+            role: selection.newRole,
+            approval_id: approval.approval_id,
+          }),
         },
       )
 
@@ -227,7 +247,9 @@ function App() {
       try {
         await loadAdminData(token)
       } catch {
-        setMessage('권한 변경은 성공했지만 목록·기록 새로고침에 실패했습니다.')
+        setMessage(
+          '권한 변경은 성공했지만 목록·기록 새로고침에 실패했습니다.',
+        )
       }
     } catch (error) {
       setMessage(errorMessage(error))
@@ -235,6 +257,7 @@ function App() {
       setBusy(false)
     }
   }
+
 
   function prepareExport() {
     if (selectedIds.length === 0 || selectedFields.length === 0) {
@@ -249,6 +272,7 @@ function App() {
     })
   }
 
+  
   async function executeExport() {
     if (!pendingExport) return
 
@@ -257,19 +281,39 @@ function App() {
     setMessage('')
 
     try {
+      // 1. 먼저 내보내기 승인 요청
+      const approvalResponse = await authorizedFetch(
+        '/approvals/export',
+        token,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            employee_ids: selection.employeeIds,
+            fields: selection.fields,
+          }),
+        },
+      )
+
+      const approval: { approval_id: number } =
+        await approvalResponse.json()
+
+      // 2. 승인 ID를 포함해 CSV 생성 요청
       const response = await authorizedFetch('/exports', token, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           employee_ids: selection.employeeIds,
           fields: selection.fields,
+          approval_id: approval.approval_id,
         }),
       })
 
+      // 3. 성공 응답만 다운로드 처리
       const blob = await response.blob()
       const url = URL.createObjectURL(blob)
-
       const link = document.createElement('a')
+
       link.href = url
       link.download = 'employees.csv'
       document.body.appendChild(link)
@@ -284,7 +328,9 @@ function App() {
       try {
         await loadAdminData(token)
       } catch {
-        setMessage('CSV 생성은 성공했지만 목록·기록 새로고침에 실패했습니다.')
+        setMessage(
+          'CSV 생성은 성공했지만 목록·기록 새로고침에 실패했습니다.',
+        )
       }
     } catch (error) {
       setMessage(errorMessage(error))
