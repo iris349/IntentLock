@@ -280,84 +280,6 @@ from datetime import timedelta
 from app.models import Approval
 from app.main import utc_now
 
-
-def test_expired_approval_is_rejected(client, admin_headers, db_session):
-    approval_response = client.post(
-        "/approvals/role-change",
-        headers=admin_headers,
-        json={"employee_id": 1, "role": "admin"},
-    )
-    assert approval_response.status_code == 200
-    approval_id = approval_response.json()["approval_id"]
-
-    # 테스트용으로 승인 만료 시간을 과거로 변경
-    approval = db_session.get(Approval, approval_id)
-    approval.expires_at = utc_now() - timedelta(minutes=1)
-    db_session.commit()
-
-    response = client.patch(
-        "/employees/1/role",
-        headers=admin_headers,
-        json={"role": "admin", "approval_id": approval_id},
-    )
-
-    assert response.status_code == 410
-
-    employees = client.get(
-        "/employees", headers=admin_headers
-    ).json()
-    employee_1 = next(
-        employee for employee in employees if employee["id"] == 1
-    )
-    assert employee_1["role"] == "user"
-
-    logs = client.get("/audit-logs", headers=admin_headers).json()
-    assert logs == []
-
-
-def test_expired_approval_is_rejected(client, admin_headers):
-    approval_response = client.post(
-        "/approvals/role-change",
-        headers=admin_headers,
-        json={"employee_id": 1, "role": "admin"},
-    )
-    assert approval_response.status_code == 200
-    approval_id = approval_response.json()["approval_id"]
-
-    # 테스트 DB의 승인 만료 시간을 과거로 변경
-    from app.database import get_db
-
-    db_generator = get_db()
-    db = next(db_generator)
-
-    try:
-        approval = db.get(Approval, approval_id)
-        assert approval is not None
-
-        approval.expires_at = utc_now() - timedelta(minutes=1)
-        db.commit()
-    finally:
-        db.close()
-
-    response = client.patch(
-        "/employees/1/role",
-        headers=admin_headers,
-        json={"role": "admin", "approval_id": approval_id},
-    )
-
-    assert response.status_code == 410
-
-    employees = client.get(
-        "/employees", headers=admin_headers
-    ).json()
-    employee_1 = next(
-        employee for employee in employees if employee["id"] == 1
-    )
-    assert employee_1["role"] == "user"
-
-    logs = client.get("/audit-logs", headers=admin_headers).json()
-    assert logs == []
-
 def test_expired_approval_is_rejected(client, admin_headers):
     approval_response = client.post(
         "/approvals/role-change",
@@ -398,3 +320,96 @@ def test_expired_approval_is_rejected(client, admin_headers):
     # 감사 로그도 생성되지 않아야 함
     logs = client.get("/audit-logs", headers=admin_headers).json()
     assert logs == []
+
+def test_export_approval_cannot_be_reused(client, admin_headers):
+    # 내보내기 승인 발급
+    approval_response = client.post(
+        "/approvals/export",
+        headers=admin_headers,
+        json={
+            "employee_ids": [2],
+            "fields": ["name"],
+        },
+    )
+    assert approval_response.status_code == 200
+    approval_id = approval_response.json()["approval_id"]
+
+    export_body = {
+        "employee_ids": [2],
+        "fields": ["name"],
+        "approval_id": approval_id,
+    }
+
+    # 첫 번째 내보내기는 성공해야 함
+    first_response = client.post(
+        "/exports",
+        headers=admin_headers,
+        json=export_body,
+    )
+    assert first_response.status_code == 200
+
+    # 같은 승인으로 다시 내보내면 거부되어야 함
+    second_response = client.post(
+        "/exports",
+        headers=admin_headers,
+        json=export_body,
+    )
+    assert second_response.status_code == 409
+
+    # 성공한 내보내기 작업만 감사 로그에 남아야 함
+    logs = client.get(
+        "/audit-logs",
+        headers=admin_headers,
+    ).json()
+
+    assert len(logs) == 1
+    assert logs[0]["action"] == "employee_export"
+
+
+def test_export_rejects_mismatched_approval(client, admin_headers):
+    # 직원 2번의 이름과 이메일을 내보내도록 승인
+    approval_response = client.post(
+        "/approvals/export",
+        headers=admin_headers,
+        json={
+            "employee_ids": [2],
+            "fields": ["name", "email"],
+        },
+    )
+    assert approval_response.status_code == 200
+    approval_id = approval_response.json()["approval_id"]
+
+    # 승인받은 필드보다 적은 범위를 요청해도 내용 불일치로 거부되어야 함
+    mismatch_response = client.post(
+        "/exports",
+        headers=admin_headers,
+        json={
+            "employee_ids": [2],
+            "fields": ["name"],
+            "approval_id": approval_id,
+        },
+    )
+    assert mismatch_response.status_code == 409
+
+    # 잘못된 요청이 승인을 소모하지 않았다면
+    # 원래 승인받은 내용으로는 내보내기가 성공해야 함
+    correct_response = client.post(
+        "/exports",
+        headers=admin_headers,
+        json={
+            "employee_ids": [2],
+            "fields": ["name", "email"],
+            "approval_id": approval_id,
+        },
+    )
+    assert correct_response.status_code == 200
+
+    # 거부된 요청은 감사 로그에 기록되지 않아야 함
+    # 성공한 요청 하나만 기록되어야 함
+    logs = client.get(
+        "/audit-logs",
+        headers=admin_headers,
+    ).json()
+
+    assert len(logs) == 1
+    assert logs[0]["action"] == "employee_export"
