@@ -5,9 +5,8 @@ from datetime import datetime, timedelta, timezone
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.responses import Response
 from fastapi.security import OAuth2PasswordRequestForm
-from sqlalchemy import select
 from sqlalchemy.orm import Session
-
+from sqlalchemy import select,update
 from app.database import get_db
 from app.models import Approval, AuditLog, Employee, User
 from app.schemas import (
@@ -73,6 +72,67 @@ def validate_approval(
 
     return approval
 
+def consume_approval_once(
+    db: Session,
+    approval: Approval,
+    current_user: User,
+    action: str,
+) -> None:
+    now = utc_now()
+
+    # 아직 사용되지 않았고, 만료되지 않은 승인만 선점한다.
+    result = db.execute(
+        update(Approval)
+        .where(
+            Approval.id == approval.id,
+            Approval.actor_user_id == current_user.id,
+            Approval.action == action,
+            Approval.consumed_at.is_(None),
+            Approval.expires_at > now,
+        )
+        .values(consumed_at=now)
+        .execution_options(synchronize_session=False)
+    )
+
+    # 승인 소비에 성공한 요청은 하나여야 한다.
+    if result.rowcount == 1:
+        return
+
+    # 선점에 실패했다면 현재 DB 상태를 다시 확인한다.
+    latest = db.execute(
+        select(
+            Approval.consumed_at,
+            Approval.expires_at,
+        ).where(Approval.id == approval.id)
+    ).one_or_none()
+
+    if latest is None:
+        raise HTTPException(
+            status_code=404,
+            detail="승인을 찾을 수 없습니다.",
+        )
+
+    consumed_at, expires_at = latest
+
+    if consumed_at is not None:
+        raise HTTPException(
+            status_code=409,
+            detail="이미 사용된 승인입니다.",
+        )
+
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+
+    if utc_now() >= expires_at:
+        raise HTTPException(
+            status_code=410,
+            detail="승인이 만료되었습니다.",
+        )
+
+    raise HTTPException(
+        status_code=409,
+        detail="승인이 더 이상 유효하지 않습니다.",
+    )
 @app.get("/health")
 def health_check():
     return {"status": "ok"}
@@ -263,8 +323,14 @@ def change_employee_role(
             detail="이미 해당 권한입니다.",
         )
 
+    consume_approval_once(
+        db,
+        approval,
+        current_user,
+        "employee_role_change",
+    )
+
     employee.role = body.role
-    approval.consumed_at = utc_now()
 
     log = AuditLog(
         actor_user_id=current_user.id,
@@ -343,6 +409,12 @@ def export_employees(
             "fields": body.fields,
         },
     )
+    consume_approval_once(
+    db,
+    approval,
+    current_user,
+    "employee_export",
+    )
     # 사용자에게 익숙한 CSV 열 이름
     field_labels = {
         "name": "이름",
@@ -376,7 +448,6 @@ def export_employees(
 
     # BOM을 포함해 한글 CSV를 생성
     csv_bytes = output.getvalue().encode("utf-8-sig")
-    approval.consumed_at = utc_now()
     db.add(
         AuditLog(
             actor_user_id=current_user.id,
